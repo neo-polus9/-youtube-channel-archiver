@@ -6,8 +6,12 @@ venv/
 # Local archive state & logs (never publish)
 downloads/
 archive.log
+archive_*.log
 *.log
 failed_downloads_*.json
+
+# Graphify knowledge graph output
+graphify-out/
 
 # Editor / OS artifacts
 .~lock.*#

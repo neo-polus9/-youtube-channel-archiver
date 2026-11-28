@@ -2,43 +2,50 @@
 """
 Autonomous Content Archiving Pipeline
 ======================================
-A production-grade YouTube channel archiver using yt-dlp.
+A production-grade channel archiver for YouTube and TikTok using yt-dlp.
 
 Features:
-- Structured directory organization: /ChannelName/Year/VideoTitle/
+- One pipeline for any supported platform: the URL is auto-detected
+- Structured directory organization: /Platform/ChannelName/Year/VideoTitle/
 - Retry logic with exponential backoff (up to 3 attempts)
-- Incremental backups via archive.log
+- Incremental backups via archive_<platform>.log
 - Metadata extraction to .json files
+- Optional cookies (file or browser) for platforms that require login
 - Comprehensive logging
 """
 
-import yt_dlp
+import argparse
+import json
+import logging
 import os
+import random
 import re
 import shutil
 import time
-import random
-import json
-import logging
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+import yt_dlp
 
 # ============================================================================
 # CONFIGURATION
 # Anchor state files to the script directory so running from a different
-# CWD can't silently create a fresh archive.log / duplicate downloads.
+# CWD can't silently create a fresh archive log / duplicate downloads.
 # ============================================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = str(BASE_DIR / "downloads")
-ARCHIVE_FILE = str(BASE_DIR / "archive.log")
 LOG_FILE = str(BASE_DIR / "pipeline.log")
 ERROR_LOG_FILE = str(BASE_DIR / "error.log")
 
 MAX_RETRIES = 3
 INITIAL_RETRY_DELAY = 5  # seconds
+
+# Cookie settings: CLI flags take precedence over these environment variables
+COOKIES_ENV = 'ARCHIVER_COOKIES'
+COOKIES_FROM_BROWSER_ENV = 'ARCHIVER_COOKIES_FROM_BROWSER'
 
 # Node is preferred because it is installed here; the Python API does not
 # read the yt-dlp CLI user config (~/.config/yt-dlp/config), so this option
@@ -46,18 +53,128 @@ INITIAL_RETRY_DELAY = 5  # seconds
 NODE_EXE = shutil.which('node')
 JS_RUNTIMES = {'node': {'path': NODE_EXE}} if NODE_EXE else {'deno': {}}
 
+# Rotating desktop user agents are an anti-throttle measure for YouTube only;
+# the other platforms get yt-dlp's own default.
 USER_AGENTS = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 ]
 
+# Structured output: /Channel/Year/VideoTitle/VideoTitle.ext
+# The channel folder falls back through uploader -> channel -> creator, since
+# each platform populates a different field.
+OUTTMPL = os.path.join(
+    '%(uploader,channel,creator|Unknown Channel)s',
+    '%(upload_date>%Y|Unknown Year)s',
+    '%(fulltitle,title)s',
+    '%(fulltitle,title)s.%(ext)s'
+)
+
+
+# ============================================================================
+# PLATFORM PROFILES
+# ============================================================================
+
+@dataclass(frozen=True)
+class PlatformProfile:
+    """Everything that differs between platforms. Nothing else branches on platform."""
+    key: str
+    label: str
+    hosts: tuple
+    format: str
+    needs_js: bool
+    sleep_interval: int
+    max_sleep_interval: int
+    sleep_interval_requests: int
+    user_agents: tuple = ()
+
+    @property
+    def archive_name(self):
+        return f"archive_{self.key}.log"
+
+
+YOUTUBE = PlatformProfile(
+    key='youtube', label='YouTube',
+    hosts=('youtube.com', 'youtu.be'),
+    format='bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
+    needs_js=True, sleep_interval=5, max_sleep_interval=15, sleep_interval_requests=1,
+    user_agents=tuple(USER_AGENTS),
+)
+
+TIKTOK = PlatformProfile(
+    key='tiktok', label='TikTok',
+    hosts=('tiktok.com', 'vm.tiktok.com', 'vt.tiktok.com'),
+    # '*' = merge only when both streams exist; never fall back to re-encoding
+    format='bestvideo*+bestaudio/best',
+    needs_js=False, sleep_interval=2, max_sleep_interval=4, sleep_interval_requests=1,
+)
+
+
+PLATFORMS = (YOUTUBE, TIKTOK)
+
+
+def detect_platform(url):
+    """Pick the PlatformProfile whose host matches the URL, or None if unknown.
+
+    Normalizes scheme case, ports and the www. / m. mobile prefixes, so e.g.
+    https://m.youtube.com/@name and https://www.tiktok.com/@name both resolve.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if parsed.scheme not in ('http', 'https') or not host:
+        return None
+
+    host = host.lower()
+    for prefix in ('www.', 'm.'):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+
+    for profile in PLATFORMS:
+        if host in profile.hosts:
+            return profile
+    return None
+
+
+def resolve_cookies(cookies_file=None, cookies_from_browser=None, env=None):
+    """Map the cookie flags (or environment variables) onto yt-dlp options.
+
+    Returns {}, {'cookiefile': path} or {'cookiesfrombrowser': spec}.
+    Raises ValueError with an actionable message on bad input. A cookie flag on
+    the command line overrides both environment variables.
+    """
+    if env is None:
+        env = os.environ
+    if not (cookies_file or cookies_from_browser):
+        cookies_file = env.get(COOKIES_ENV)
+        cookies_from_browser = env.get(COOKIES_FROM_BROWSER_ENV)
+
+    if cookies_file and cookies_from_browser:
+        raise ValueError(
+            "Use either a cookie file or a browser, not both "
+            f"(--cookies / {COOKIES_ENV} vs --cookies-from-browser / {COOKIES_FROM_BROWSER_ENV})."
+        )
+
+    if cookies_file:
+        if not Path(cookies_file).is_file():
+            raise ValueError(f"Cookie file not found: {cookies_file}")
+        return {'cookiefile': cookies_file}
+
+    if cookies_from_browser:
+        return {'cookiesfrombrowser': cookies_from_browser}
+
+    return {}
+
 
 # ============================================================================
 # LOGGING SETUP
 # ============================================================================
 
-def setup_logging():
+def setup_logging(log_file=LOG_FILE, error_log_file=ERROR_LOG_FILE):
     """Configure dual logging: file + console."""
     
     # Main logger
@@ -68,7 +185,7 @@ def setup_logging():
     logger.setLevel(logging.DEBUG)
     
     # File handler - detailed logs
-    file_handler = logging.FileHandler(LOG_FILE, encoding='utf-8')
+    file_handler = logging.FileHandler(log_file, encoding='utf-8')
     file_handler.setLevel(logging.DEBUG)
     file_format = logging.Formatter(
         '%(asctime)s | %(levelname)-8s | %(message)s',
@@ -83,7 +200,7 @@ def setup_logging():
     console_handler.setFormatter(console_format)
     
     # Error file handler
-    error_handler = logging.FileHandler(ERROR_LOG_FILE, encoding='utf-8')
+    error_handler = logging.FileHandler(error_log_file, encoding='utf-8')
     error_handler.setLevel(logging.ERROR)
     error_handler.setFormatter(file_format)
     
@@ -125,11 +242,22 @@ class _ErrorCollector:
 
 
 class ContentArchiver:
-    """Production-grade YouTube channel archiver."""
+    """Platform-agnostic channel archiver driven by a PlatformProfile."""
 
-    def __init__(self, output_dir=OUTPUT_DIR):
+    def __init__(self, profile, cookies=None, output_dir=OUTPUT_DIR, base_dir=BASE_DIR):
+        self.profile = profile
+        self.cookies = dict(cookies or {})
         self.output_dir = output_dir
-        self.logger = setup_logging()
+        self.base_dir = Path(base_dir)
+        self.archive_file = str(self.base_dir / profile.archive_name)
+        migrated = self._migrate_legacy_archive()
+        self.logger = setup_logging(
+            str(self.base_dir / "pipeline.log"),
+            str(self.base_dir / "error.log"),
+        )
+        if migrated:
+            self.logger.info(f"Renamed legacy archive.log -> {profile.archive_name} "
+                             "so earlier downloads are still skipped")
         self.failed_downloads = []
         self._error_collector = _ErrorCollector(self.logger)
         self._progress_marks = {}
@@ -141,24 +269,34 @@ class ContentArchiver:
         self.logger.info("AUTONOMOUS CONTENT ARCHIVING PIPELINE")
         self.logger.info("=" * 60)
     
+    def _migrate_legacy_archive(self):
+        """Carry the pre-multi-platform `archive.log` over to `archive_<platform>.log`.
+
+        Older versions archived YouTube under `archive.log`. Without this, the
+        first run after upgrading would see an empty archive log and
+        re-download the whole channel. Returns True when a rename happened.
+        """
+        if self.profile.key != YOUTUBE.key:
+            return False
+        legacy = self.base_dir / 'archive.log'
+        if legacy.is_file() and not Path(self.archive_file).exists():
+            legacy.rename(self.archive_file)
+            return True
+        return False
+
     def get_ydl_options(self):
-        """Build yt-dlp options with production settings."""
-        return {
-            # Format: Best quality with ffmpeg merge
-            'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
+        """Build yt-dlp options: shared base + the profile's overrides."""
+        profile = self.profile
+        options = {
+            # Format per platform (best quality; ffmpeg merge where applicable)
+            'format': profile.format,
             'merge_output_format': 'mp4',
             
-            # Structured output: /Channel/Year/VideoTitle/VideoTitle.ext
-            'outtmpl': os.path.join(
-                self.output_dir,
-                '%(uploader)s',
-                '%(upload_date>%Y)s',
-                '%(title)s',
-                '%(title)s.%(ext)s'
-            ),
+            # Structured output: /Platform/Channel/Year/VideoTitle/VideoTitle.ext
+            'outtmpl': os.path.join(self.output_dir, profile.label, OUTTMPL),
             
             # Incremental backup - skip already downloaded
-            'download_archive': ARCHIVE_FILE,
+            'download_archive': self.archive_file,
             
             # Metadata extraction
             'writeinfojson': True,
@@ -174,18 +312,14 @@ class ContentArchiver:
             'logger': self._error_collector,
             
             # Anti-throttling measures
-            'user_agent': random.choice(USER_AGENTS),
-            'sleep_interval': 5,
-            'max_sleep_interval': 15,
-            'sleep_interval_requests': 1,
+            'sleep_interval': profile.sleep_interval,
+            'max_sleep_interval': profile.max_sleep_interval,
+            'sleep_interval_requests': profile.sleep_interval_requests,
             # Make all connections via IPv4. yt-dlp >=2025 uses source_address
             # for this; the old 'force_ipv4' key is silently ignored, which
             # lets connections fall back to a broken/filtered IPv6 route.
             'source_address': '0.0.0.0',
 
-            # JavaScript challenge solving: enable Node when available.
-            'js_runtimes': JS_RUNTIMES,
-            
             # Progress hooks
             'progress_hooks': [self._progress_hook],
             'postprocessor_hooks': [self._postprocessor_hook],
@@ -196,6 +330,16 @@ class ContentArchiver:
             'verbose': False,
             'noprogress': True,
         }
+
+        if profile.user_agents:
+            options['user_agent'] = random.choice(profile.user_agents)
+
+        # JavaScript challenge solving (YouTube): enable Node when available.
+        if profile.needs_js:
+            options['js_runtimes'] = JS_RUNTIMES
+
+        options.update(self.cookies)
+        return options
     
     def _progress_hook(self, d):
         """Track download progress."""
@@ -295,11 +439,12 @@ class ContentArchiver:
     
     def archive_channel(self, channel_url):
         """
-        Archive all videos from a YouTube channel.
+        Archive all videos from a channel on the archiver's platform.
         
         Uses incremental backup to skip already-downloaded videos.
         """
         self.logger.info("-" * 60)
+        self.logger.info(f"PLATFORM: {self.profile.label}")
         self.logger.info(f"TARGET: {channel_url}")
         self.logger.info("-" * 60)
         
@@ -313,7 +458,7 @@ class ContentArchiver:
         self.logger.info("ARCHIVE SUMMARY")
         self.logger.info("=" * 60)
         self.logger.info(f"Duration: {duration}")
-        self.logger.info(f"Archive file: {ARCHIVE_FILE}")
+        self.logger.info(f"Archive file: {self.archive_file}")
         self.logger.info(f"Output directory: {self.output_dir}")
         
         if self.failed_downloads:
@@ -326,10 +471,13 @@ class ContentArchiver:
     
     def _save_failed_report(self):
         """Save failed downloads to a JSON report."""
-        report_file = str(BASE_DIR / f"failed_downloads_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        report_file = str(self.base_dir / (
+            f"failed_downloads_{self.profile.key}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        ))
         with open(report_file, 'w', encoding='utf-8') as f:
             json.dump(self.failed_downloads, f, indent=2, ensure_ascii=False)
         self.logger.info(f"Failed downloads report: {report_file}")
+
 
 
 # ============================================================================
@@ -354,30 +502,61 @@ def sanitize_url(raw):
     return None
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Archive a YouTube or TikTok channel. The platform is detected from the URL."
+    )
+    parser.add_argument('url', nargs='?', help="Channel URL (prompted for if omitted)")
+    parser.add_argument('--cookies', help=f"Netscape-format cookie file (or set {COOKIES_ENV})")
+    parser.add_argument(
+        '--cookies-from-browser', metavar='BROWSER[+KEYRING][:PROFILE]',
+        help=f"Read cookies from a browser, e.g. firefox or chrome:Default (or set {COOKIES_FROM_BROWSER_ENV})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    
     print("""
 ╔══════════════════════════════════════════════════════════════╗
-║     AUTONOMOUS CONTENT ARCHIVING PIPELINE v1.0               ║
-║     Production-Grade YouTube Channel Archiver                ║
+║     AUTONOMOUS CONTENT ARCHIVING PIPELINE v2.0               ║
+║     YouTube · TikTok Channel Archiver                        ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  Features:                                                   ║
-║  • Structured directories: /Channel/Year/VideoTitle/         ║
+║  • One pipeline for any supported platform (auto-detected)   ║
+║  • Structured directories: /Platform/Channel/Year/VideoTitle/║
 ║  • Retry logic with exponential backoff                      ║
-║  • Incremental backups (archive.log)                         ║
+║  • Incremental backups (archive_<platform>.log)              ║
 ║  • Metadata extraction (.json, .description, .jpg)           ║
 ╚══════════════════════════════════════════════════════════════╝
     """)
     
-    raw_url = input("Enter YouTube Channel URL: ")
+    raw_url = args.url or input("Enter channel URL (YouTube or TikTok): ")
     url = sanitize_url(raw_url)
 
     if not url:
         print("[ERROR] No valid URL provided (expected an http(s) URL).")
-        return
-    
-    archiver = ContentArchiver()
-    archiver.archive_channel(url)
+        return 1
+
+    profile = detect_platform(url)
+    if profile is None:
+        hosts = ', '.join(sorted({h for p in PLATFORMS for h in p.hosts if not h.startswith(('vm.', 'vt.'))}))
+        print(f"[ERROR] Unsupported platform for: {url}")
+        print(f"        Supported hosts: {hosts}")
+        return 1
+    print(f"Detected platform: {profile.label}")
+
+    try:
+        cookies = resolve_cookies(args.cookies, args.cookies_from_browser)
+    except ValueError as e:
+        print(f"[ERROR] {e}")
+        return 1
+
+    archiver = ContentArchiver(profile, cookies)
+    success = archiver.archive_channel(url)
+    return 0 if success else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
