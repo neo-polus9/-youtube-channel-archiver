@@ -520,7 +520,7 @@ def main(argv=None):
     
     print("""
 ╔══════════════════════════════════════════════════════════════╗
-║     AUTONOMOUS CONTENT ARCHIVING PIPELINE v2.0               ║
+║     AUTONOMOUS CONTENT ARCHIVING PIPELINE v1.0.1             ║
 ║     YouTube · TikTok Channel Archiver                        ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  Features:                                                   ║

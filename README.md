@@ -1,6 +1,6 @@
 # Autonomous Content Archiving Pipeline
 
-> Production-grade **full-channel archiver** for **YouTube and TikTok**, built on yt-dlp — one command, auto-detected platform, structured output, retries, incremental backups.
+> v1.0.1 — Production-grade **full-channel archiver** for **YouTube and TikTok**, built on yt-dlp — one command, auto-detected platform, structured output, retries, incremental backups.
 
 A **production-grade** channel archiver using yt-dlp. Paste a channel URL; the platform is detected from the URL and the same pipeline downloads every video the channel has.
 
@@ -50,7 +50,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-`requirements.txt` pins `yt-dlp[default]>=2026.11.23` — TikTok extraction fixes landed in that release, so older versions are not supported.
+`requirements.txt` requires **yt-dlp version 2026.11.23 or newer** (pinned as `yt-dlp[default]>=2026.11.23`; yt-dlp releases use date-style version numbers, so this is its latest version, not a calendar date). TikTok extraction fixes landed in that release, so older versions are not supported.
 
 ---
 

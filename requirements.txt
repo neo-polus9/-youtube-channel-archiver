@@ -1,1 +1,1 @@
-yt-dlp[default]>=2026.11.23
+yt-dlp[default]>=2026.11.23  # yt-dlp version 2026.11.23 (date-style versioning); TikTok fixes require this release or newer
