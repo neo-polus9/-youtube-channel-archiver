@@ -43,8 +43,8 @@ ffmpeg -version
 ## First-Time Setup
 
 ```bash
-git clone https://github.com/neo-polus9/-youtube-channel-archiver.git
-cd ./-youtube-channel-archiver   # leading dash: prefix with ./ or cd misreads it as an option
+git clone https://github.com/neo-polus9/social-channel-archiver.git
+cd social-channel-archiver
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
